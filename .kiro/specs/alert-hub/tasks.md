@@ -1,0 +1,352 @@
+# Implementation Plan: AlertHub
+
+## Overview
+
+Implement AlertHub as a production-grade multi-tenant alert management SaaS platform on Laravel 13. The implementation follows a layered approach: database schema first, then tenant isolation infrastructure, then resource CRUD APIs, then the webhook ingestion and processing pipeline, then the event/listener system, and finally the AlertMetrics module integration. All code is PHP using Laravel conventions, tested with Pest PHP.
+
+## Tasks
+
+- [x] 1. Database migrations and schema
+  - [x] 1.1 Create `organizations` migration
+    - Define `id` (bigint PK), `uuid` (char 36, unique), `name` (varchar 255), `api_token` (varchar 64, unique), `created_at`, `updated_at`, `deleted_at`
+    - _Requirements: 14.1_
+  - [x] 1.2 Create `projects` migration
+    - Define `id`, `uuid`, `organization_id` (FK → organizations, cascadeOnDelete), `name`, timestamps, `deleted_at`
+    - Add index on `organization_id`
+    - _Requirements: 14.2_
+  - [x] 1.3 Create `subscribers` migration
+    - Define `id`, `uuid`, `project_id` (FK → projects, cascadeOnDelete), `email`, `external_id` (nullable), `notification_count` (unsigned int, default 0), `last_notified_at` (nullable), timestamps, `deleted_at`
+    - Add composite unique index on `(project_id, email)` and index on `project_id`
+    - _Requirements: 14.3, 14.8_
+  - [x] 1.4 Create `alert_rules` migration
+    - Define `id`, `uuid`, `project_id` (FK → projects, cascadeOnDelete), `name`, `conditions` (JSON), `is_active` (boolean, default true), `escalation_threshold` (unsigned int, nullable), timestamps, `deleted_at`
+    - Add index on `project_id`
+    - _Requirements: 14.4_
+  - [x] 1.5 Create `webhook_sources` migration
+    - Define `id`, `uuid`, `project_id` (FK → projects, cascadeOnDelete), `name`, `source_key`, `is_active` (boolean, default true), `signing_secret` (nullable), `payload_schema` (JSON, nullable), timestamps, `deleted_at`
+    - Add composite unique index on `(project_id, source_key)` and index on `project_id`
+    - _Requirements: 14.5, 14.7_
+  - [x] 1.6 Create `notifications` migration
+    - Define `id`, `uuid`, `project_id` (FK → projects), `subscriber_id` (FK → subscribers), `alert_rule_id` (FK → alert_rules), `payload` (JSON), `status` (enum: `pending`, `sent`, `failed`), `created_at`, `updated_at`
+    - Add indexes on `project_id`, `subscriber_id`, `alert_rule_id`
+    - _Requirements: 14.6, 14.9_
+
+- [x] 2. Eloquent models and tenant scope
+  - [x] 2.1 Create `Organization` model
+    - Use `HasUuids` trait, `SoftDeletes`, `$hidden = ['id']`
+    - Define `$fillable` for `name` and `api_token`
+    - Define `hasMany` relationships to `Project`
+    - _Requirements: 2.7, 14.1_
+  - [x] 2.2 Create `Project` model
+    - Use `HasUuids`, `SoftDeletes`, `$hidden = ['id']`
+    - Define `belongsTo Organization`, `hasMany Subscriber`, `hasMany AlertRule`, `hasMany WebhookSource`, `hasMany Notification`
+    - _Requirements: 3.6, 14.2_
+  - [x] 2.3 Create `Subscriber`, `AlertRule`, `WebhookSource`, and `Notification` models
+    - All use `HasUuids`, `SoftDeletes` (except `Notification`), `$hidden = ['id']`
+    - Define appropriate `belongsTo` and `hasMany` relationships
+    - Cast `conditions` and `payload_schema` as arrays, `is_active` as boolean, `payload` as array, `status` as enum
+    - _Requirements: 4.5, 5.5, 6.5, 7.5, 14.3–14.6_
+  - [x] 2.4 Implement `TenantScope` global Eloquent scope
+    - Implement `Illuminate\Database\Eloquent\Scope`
+    - Apply `WHERE organization_id = ?` for `Project`; apply `WHERE project_id IN (SELECT id FROM projects WHERE organization_id = ?)` for nested models
+    - Resolve the bound `Organization` from the container; throw `UnresolvableTenantException` if none is bound
+    - Register as a global scope on `Project`, `Subscriber`, `AlertRule`, `WebhookSource`, and `Notification`
+    - _Requirements: 1.4, 1.5, 1.6_
+  - [x] 2.5 Write property test for tenant isolation (Property 1)
+    - **Property 1: Tenant isolation — no cross-tenant resource access**
+    - Generate N random org pairs, verify all cross-tenant resource access returns 404
+    - **Validates: Requirements 1.4, 1.5, 3.3**
+
+- [x] 3. Tenant middleware and authentication
+  - [x] 3.1 Implement `TenantMiddleware`
+    - Extract Bearer token from `Authorization` header
+    - Query `organizations` table for matching `api_token`
+    - On miss: return `401 {"message": "Unauthorized"}`
+    - On hit: bind `Organization` instance as request-scoped singleton via `app()->instance(Organization::class, $org)`
+    - _Requirements: 1.1, 1.2, 1.3_
+  - [x] 3.2 Register `TenantMiddleware` and configure API route groups
+    - Register middleware alias in `bootstrap/app.php`
+    - Apply middleware to all `/api/*` routes except the webhook ingestion endpoint
+    - Configure Laravel's exception handler to render all exceptions as JSON for API routes (404, 403, 500 responses)
+    - _Requirements: 1.1, 13.3, 13.4, 13.5, 13.6_
+
+- [x] 4. Organization API
+  - [x] 4.1 Create `OrganizationFormRequest`
+    - Validate `name`: required, string, max:255
+    - _Requirements: 2.6_
+  - [x] 4.2 Create `OrganizationResource`
+    - Expose `uuid`, `name`, `api_token`, `created_at`, `updated_at`, `deleted_at` in ISO 8601 format
+    - Hide internal `id`
+    - _Requirements: 2.2, 13.1, 13.7_
+  - [x] 4.3 Implement `OrganizationController` with full CRUD
+    - `POST /api/organizations`: create with securely generated unique `api_token` (e.g., `Str::random(64)`), return 201
+    - `GET /api/organizations/{uuid}`: return resource
+    - `PUT /api/organizations/{uuid}`: update `name`, return resource
+    - `DELETE /api/organizations/{uuid}`: soft-delete, return 204
+    - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5_
+  - [x] 4.4 Write feature tests for Organization CRUD
+    - Test successful creation (201 + `api_token` present), validation errors (422), not-found (404), update, soft-delete
+    - _Requirements: 2.1–2.7, 15.5_
+
+- [x] 5. Project API
+  - [x] 5.1 Create `ProjectFormRequest` and `ProjectResource`
+    - `ProjectFormRequest`: validate `name` required, string, max:255
+    - `ProjectResource`: expose `uuid`, `name`, `organization_uuid`, timestamps; conditionally include `subscribers` and `alert_rules` when `?includes=` is present
+    - _Requirements: 3.2, 3.5, 13.1, 13.7_
+  - [x] 5.2 Implement `ProjectController` with full CRUD
+    - All queries scoped to resolved Organization via `TenantScope`
+    - `GET /api/projects`: paginated (default 15), eager-load when `?includes=subscribers,alert_rules`
+    - `POST /api/projects`: create, return 201
+    - `GET /api/projects/{uuid}`: return resource
+    - `PUT /api/projects/{uuid}`: update, return resource
+    - `DELETE /api/projects/{uuid}`: soft-delete, return 204
+    - _Requirements: 3.1, 3.3, 3.4, 3.5, 3.6, 3.7_
+  - [x] 5.3 Write feature tests for Project CRUD
+    - Test creation, validation, not-found, tenant scoping (cross-org returns 404), pagination, `?includes` eager-loading
+    - _Requirements: 3.1–3.7, 15.5_
+
+- [x] 6. Subscriber API
+  - [x] 6.1 Create `SubscriberFormRequest` and `SubscriberResource`
+    - `SubscriberFormRequest`: validate `email` required/valid email, `external_id` optional string max:255; enforce unique `(project_id, email)` at validation layer
+    - `SubscriberResource`: expose `uuid`, `email`, `external_id`, `notification_count`, `last_notified_at`, timestamps in ISO 8601
+    - _Requirements: 4.2, 4.6, 13.1, 13.7_
+  - [x] 6.2 Implement `SubscriberController` with full CRUD
+    - All queries scoped to Organization and specified Project
+    - `GET /api/projects/{project_uuid}/subscribers`: paginated (default 15)
+    - `POST`, `GET`, `PUT`, `DELETE` per spec routes
+    - Soft-delete on `DELETE`
+    - _Requirements: 4.1, 4.3, 4.4, 4.5, 4.7_
+  - [x] 6.3 Write feature tests for Subscriber CRUD
+    - Test creation, duplicate email 422, validation errors, not-found, tenant scoping, pagination
+    - _Requirements: 4.1–4.7, 15.5_
+  - [x] 6.4 Write property test for uniqueness constraints (Property 9)
+    - **Property 9: Uniqueness constraints are enforced within project scope**
+    - Generate random emails/source_keys, attempt duplicates within and across projects, verify 422 within / success across
+    - **Validates: Requirements 4.6, 6.2, 14.7, 14.8**
+
+- [x] 7. AlertRule API
+  - [x] 7.1 Create `AlertRuleFormRequest` and `AlertRuleResource`
+    - `AlertRuleFormRequest`: validate `name` required string, `conditions` required array, `is_active` required boolean
+    - `AlertRuleResource`: expose `uuid`, `name`, `conditions`, `is_active`, `escalation_threshold`, timestamps
+    - _Requirements: 5.2, 13.1, 13.7_
+  - [x] 7.2 Implement `AlertRuleController` with full CRUD
+    - All queries scoped to Organization and specified Project
+    - Paginated index (default 15), soft-delete on `DELETE`
+    - _Requirements: 5.1, 5.3, 5.4, 5.5, 5.6_
+  - [x] 7.3 Write feature tests for AlertRule CRUD
+    - Test creation, validation errors, not-found, tenant scoping, pagination
+    - _Requirements: 5.1–5.6, 15.5_
+
+- [x] 8. WebhookSource API
+  - [x] 8.1 Create `WebhookSourceFormRequest` and `WebhookSourceResource`
+    - `WebhookSourceFormRequest`: validate `name` required string, `source_key` required string unique-within-project, `is_active` required boolean, `signing_secret` optional string
+    - `WebhookSourceResource`: expose `uuid`, `name`, `source_key`, `is_active`, timestamps — do NOT include `signing_secret`
+    - _Requirements: 6.2, 13.1, 13.7_
+  - [x] 8.2 Implement `WebhookSourceController` with full CRUD
+    - All queries scoped to Organization and specified Project
+    - Paginated index (default 15), soft-delete on `DELETE`
+    - _Requirements: 6.1, 6.3, 6.4, 6.5, 6.6_
+  - [x] 8.3 Write feature tests for WebhookSource CRUD
+    - Test creation, duplicate source_key 422, validation errors, not-found, tenant scoping, pagination
+    - _Requirements: 6.1–6.6, 15.5_
+
+- [x] 9. Notification API
+  - [x] 9.1 Create `NotificationResource`
+    - Expose `uuid`, `status`, `payload`, `created_at`, `updated_at` in ISO 8601
+    - Conditionally include `subscriber` and `alert_rule` when `?includes=` is present
+    - _Requirements: 7.4, 13.1, 13.7_
+  - [x] 9.2 Implement `NotificationController` (read-only)
+    - `GET /api/projects/{project_uuid}/notifications`: paginated (default 15), eager-load when `?includes=subscriber,alert_rule`
+    - `GET /api/projects/{project_uuid}/notifications/{uuid}`: return resource
+    - All queries scoped to Organization and specified Project
+    - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5_
+  - [x] 9.3 Write feature tests for Notification read endpoints
+    - Test listing, show, not-found, tenant scoping, pagination, `?includes` eager-loading
+    - _Requirements: 7.1–7.5, 15.5_
+  - [x] 9.4 Write property test for API response structure and timestamps (Property 8)
+    - **Property 8: API responses always include required structural keys and ISO 8601 timestamps**
+    - Generate random resources across all endpoints, verify `data`/`links`/`meta` keys and ISO 8601 timestamp format
+    - **Validates: Requirements 13.1, 13.2, 13.7**
+
+- [x] 10. Checkpoint — Ensure all CRUD API tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [x] 11. Webhook ingestion endpoint
+  - [x] 11.1 Implement `WebhookController`
+    - `POST /api/webhooks/{project_uuid}/{source_key}` — no auth middleware
+    - Look up `Project` by `project_uuid` and `WebhookSource` by `source_key` scoped to that project; return 404 if either not found
+    - Return 422 `{"message": "Webhook source is inactive"}` if `is_active` is false
+    - If `signing_secret` is non-null, verify `X-Hub-Signature-256` header against `HMAC-SHA256(signing_secret, raw_body)`; return 401 `{"message": "Invalid signature"}` on mismatch
+    - Dispatch `ProcessWebhookJob` with a DTO containing project, webhook source, and raw payload
+    - Return 202 `{"message": "Accepted"}`
+    - _Requirements: 8.1, 8.2, 8.3, 8.4, 8.5, 8.6, 8.7, 8.8_
+  - [x] 11.2 Write feature tests for webhook ingestion (Property 5, Property 6)
+    - Test valid payload → 202 + job dispatched; inactive source → 422; invalid signature → 401; missing project/source → 404; valid signature → 202
+    - **Property 5: Webhook signature verification rejects tampered payloads** — **Validates: Requirements 8.5, 8.6**
+    - **Property 6: Inactive WebhookSource rejects all payloads** — **Validates: Requirements 8.4**
+    - _Requirements: 8.1–8.8, 15.1_
+
+- [x] 12. Pipeline infrastructure
+  - [x] 12.1 Implement `HandlerResult` enum and `HandlerInterface`
+    - `HandlerResult` enum with cases `CONTINUE`, `QUIT`, `SKIP_TO_DISPATCH`
+    - `HandlerInterface` with `handle(WebhookContext $context): HandlerResult`
+    - _Requirements: 9.2, 9.3, 9.4_
+  - [x] 12.2 Implement `WebhookContext` DTO
+    - Readonly class with `Project $project`, `WebhookSource $webhookSource`, `array $payload`, `?Subscriber $subscriber`, `?AlertRule $alertRule`
+    - Implement `withSubscriber(Subscriber $subscriber): self` and `withAlertRule(AlertRule $alertRule): self` returning new instances
+    - _Requirements: 9.11_
+  - [x] 12.3 Implement `Pipeline` executor
+    - Accept ordered array of `HandlerInterface` instances
+    - On `CONTINUE`: advance to next handler with updated context
+    - On `QUIT`: stop immediately, return without creating notification
+    - On `SKIP_TO_DISPATCH`: jump directly to `NotificationDispatchHandler`
+    - Wrap each handler call in try/catch; re-throw to allow job retry
+    - _Requirements: 9.1, 9.2, 9.3, 9.4_
+
+- [x] 13. Pipeline handlers
+  - [x] 13.1 Implement `DeduplicationHandler`
+    - Compute cache key: `md5(project_uuid . source_key . serialize(payload))`
+    - Return `QUIT` on cache hit (5-min TTL); store key and return `CONTINUE` on miss
+    - _Requirements: 9.5, 9.6_
+  - [x] 13.2 Write unit tests for `DeduplicationHandler` (Property 2)
+    - Test cache hit → `QUIT`; cache miss → `CONTINUE` + key stored; use `Cache::fake()`
+    - **Property 2: Deduplication is idempotent within the TTL window** — run pipeline twice with same payload, assert exactly 1 notification created
+    - **Validates: Requirements 9.5, 9.6**
+    - _Requirements: 15.2, 15.7_
+  - [x] 13.3 Implement `ValidationHandler`
+    - Validate payload against `webhook_sources.payload_schema` (JSON Schema) if schema is defined
+    - Return `QUIT` on failure; return `CONTINUE` on pass or when no schema is defined
+    - _Requirements: 9.7_
+  - [x] 13.4 Write unit tests for `ValidationHandler`
+    - Test invalid payload → `QUIT`; valid payload → `CONTINUE`; no schema → `CONTINUE`
+    - _Requirements: 15.2_
+  - [x] 13.5 Implement `SubscriberMatchHandler`
+    - Resolve `Subscriber` from `payload['email']` or `payload['external_id']` within the Project
+    - Return `QUIT` if no match; return `CONTINUE` with updated context containing resolved subscriber
+    - _Requirements: 9.8_
+  - [x] 13.6 Write unit tests for `SubscriberMatchHandler` (Property 7)
+    - Test matching email → `CONTINUE` with subscriber; matching `external_id` → `CONTINUE`; no match → `QUIT`
+    - **Property 7: SubscriberMatchHandler resolves by email or external_id** — generate matching/non-matching payloads, verify CONTINUE/QUIT
+    - **Validates: Requirements 9.8**
+    - _Requirements: 15.2_
+  - [x] 13.7 Implement `RuleEvaluationHandler`
+    - Evaluate all active `AlertRule` records for the Project against payload conditions
+    - Return `QUIT` if no rule matches; return `CONTINUE` with updated context containing matched rule
+    - _Requirements: 9.9_
+  - [x] 13.8 Write unit tests for `RuleEvaluationHandler`
+    - Test matching rule → `CONTINUE` with rule; no matching rule → `QUIT`
+    - _Requirements: 15.2_
+  - [x] 13.9 Implement `NotificationDispatchHandler`
+    - Create `Notification` record with status `pending`
+    - Fire `NotificationCreated` event with the Notification instance
+    - Dispatch `SendNotificationJob`
+    - Return `CONTINUE`
+    - _Requirements: 9.10, 11.1_
+  - [x] 13.10 Write unit tests for `NotificationDispatchHandler` (Property 3)
+    - Test successful dispatch: Notification created, event fired, job dispatched → `CONTINUE`
+    - **Property 3: Pipeline QUIT prevents Notification creation** — generate payloads triggering QUIT at each handler position, verify no Notification record and no `SendNotificationJob` dispatched
+    - **Validates: Requirements 9.3**
+    - _Requirements: 15.2_
+
+- [x] 14. Queue jobs
+  - [x] 14.1 Implement `ProcessWebhookJob`
+    - Implement `ShouldQueue`, `ShouldBeUnique`
+    - Unique key: `md5(project_uuid . serialize(payload))`
+    - Queue: `webhooks`; max attempts: 3; backoff: `[10, 30, 60]`
+    - Construct `WebhookContext` DTO and run through `Pipeline` with all five handlers
+    - `failed()`: log project UUID, source key, exception message
+    - _Requirements: 10.1, 10.3, 10.5, 10.7_
+  - [x] 14.2 Implement `SendNotificationJob`
+    - Implement `ShouldQueue`, `ShouldBeUnique`
+    - Unique key: `notification_uuid`
+    - Queue: `notifications`; max attempts: 5; backoff: `[5, 15, 30, 60, 120]`
+    - Update `Notification.status` to `sent` on success
+    - `failed()`: update `Notification.status` to `failed`, log failure
+    - _Requirements: 10.2, 10.4, 10.6, 10.8_
+  - [x] 14.3 Write unit tests for `ProcessWebhookJob` and `SendNotificationJob`
+    - `ProcessWebhookJob`: successful execution runs pipeline; `failed()` logs correctly
+    - `SendNotificationJob`: successful execution sets status to `sent`; `failed()` sets status to `failed`
+    - Use `Queue::fake()` to assert dispatch without executing
+    - _Requirements: 10.1–10.8, 15.4_
+
+- [x] 15. Checkpoint — Ensure all pipeline and job tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [-] 16. Event and listener system
+  - [x] 16.1 Create `NotificationCreated` event
+    - Carry the `Notification` instance as a public property
+    - _Requirements: 11.1_
+  - [x] 16.2 Implement `UpdateSubscriberStats` listener
+    - Increment `subscriber.notification_count` by 1
+    - Set `subscriber.last_notified_at` to `now()`
+    - _Requirements: 11.4_
+  - [x] 16.3 Implement `CheckEscalation` listener
+    - Read updated `notification_count` from subscriber
+    - Compare against `alert_rule.escalation_threshold` (if set)
+    - Log a warning if threshold is exceeded
+    - _Requirements: 11.5_
+  - [x] 16.4 Register listeners in `EventServiceProvider`
+    - Register `UpdateSubscriberStats` as first listener and `CheckEscalation` as second for `NotificationCreated`
+    - _Requirements: 11.2, 11.3, 11.6_
+  - [x] 16.5 Write unit tests for `NotificationCreated` event and listeners (Property 4)
+    - Test `UpdateSubscriberStats` fires first and increments count; `CheckEscalation` fires second and logs warning when threshold exceeded
+    - **Property 4: Subscriber stats accurately reflect Notification history** — generate N notifications for random subscribers, verify `notification_count` = N and `last_notified_at` = most recent `created_at`, and escalation logging when threshold exceeded
+    - **Validates: Requirements 11.4, 11.5**
+    - _Requirements: 11.1–11.6, 15.6_
+
+- [x] 17. AlertMetrics legacy module
+  - [x] 17.1 Implement `SubscriberResolver`
+    - Resolve subscriber by `email` or `external_id` within a given Project scope
+    - Accept Project as a parameter — no global state
+    - _Requirements: 12.2_
+  - [x] 17.2 Implement `MetricsAggregator`
+    - Aggregate `notification_count` and `last_notified_at` from `notifications` table for a given subscriber and time window
+    - _Requirements: 12.3_
+  - [x] 17.3 Implement `DigestScheduler`
+    - Schedule digest delivery jobs for active subscribers based on their configured digest frequency
+    - _Requirements: 12.4_
+  - [x] 17.4 Implement `EngagementScorer`
+    - Compute `acknowledged_count / total_count` within a configurable rolling window per subscriber
+    - _Requirements: 12.5_
+  - [x] 17.5 Create and register `MetricsServiceProvider`
+    - Register `SubscriberResolver`, `MetricsAggregator`, `DigestScheduler`, and `EngagementScorer` as singletons
+    - Register provider in `bootstrap/providers.php` without modifying any core service bindings
+    - _Requirements: 12.1, 12.6_
+
+- [x] 18. Tenant isolation feature tests
+  - [x] 18.1 Write feature tests for tenant isolation
+    - Verify Organization A's token cannot list, show, update, or delete Organization B's Projects, Subscribers, AlertRules, WebhookSources, or Notifications — all return 404
+    - _Requirements: 1.4, 1.5, 15.3_
+
+- [x] 19. Bug investigation and documentation
+  - [x] 19.1 Investigate and document tenant leakage bugs in `BUG_REPORT.md`
+    - Identify root cause, applied fix, regression test reference, and prevention strategy
+    - _Requirements: 16.1_
+  - [x] 19.2 Investigate and document cache key collision bugs in `BUG_REPORT.md`
+    - Identify root cause in `DeduplicationHandler`, applied fix, regression test reference, and prevention strategy
+    - _Requirements: 16.2_
+  - [x] 19.3 Investigate and document race conditions in queue job uniqueness in `BUG_REPORT.md`
+    - Identify root cause in `ProcessWebhookJob`/`SendNotificationJob` `ShouldBeUnique` implementation, applied fix, regression test reference, and prevention strategy
+    - _Requirements: 16.3_
+  - [x] 19.4 Investigate and document queue job duplication bugs in `BUG_REPORT.md`
+    - Identify root cause, applied fix, regression test reference, and prevention strategy
+    - _Requirements: 16.4_
+  - [x] 19.5 Investigate and document stale singleton state bugs in `BUG_REPORT.md`
+    - Identify root cause in `MetricsServiceProvider` singletons, applied fix, regression test reference, and prevention strategy
+    - _Requirements: 16.5_
+  - [x] 19.6 Investigate and document inconsistent metrics bugs in `BUG_REPORT.md`
+    - Identify root cause in `MetricsAggregator` or `EngagementScorer`, applied fix, regression test reference, and prevention strategy
+    - _Requirements: 16.6_
+
+- [x] 20. Final checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+## Notes
+
+- Tasks marked with `*` are optional and can be skipped for faster MVP
+- Each task references specific requirements for traceability
+- Checkpoints at tasks 10, 15, and 20 ensure incremental validation
+- Property tests validate universal correctness properties (Properties 1–9 from the design)
+- Unit tests validate specific examples and edge cases
+- All pipeline handler unit tests use `Cache::fake()` and `Queue::fake()` — no real DB or cache required
+- The test runner is Pest PHP (`./vendor/bin/pest`); run with `--filter` to target specific tests
